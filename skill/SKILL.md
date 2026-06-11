@@ -1,212 +1,104 @@
 ---
 name: ask-fable
-version: 1.0.0
-description: Delegate hyper-complex tasks — specs, architecture, deep research, and big ideas — to a Claude Code worker running Fable 5, spawned inside herdr. Trigger when the user says "ask fable", "send to fable", "let fable think about this", or asks you (Hermes) to get a second opinion or a deep spec from a more capable model.
+version: 1.1.0
+description: Delegate hyper-complex tasks — specs, architecture, deep research, and big ideas — to an interactive Claude Code worker running Fable 5, spawned inside herdr. Trigger when the user says "ask fable", "send to fable", "let fable think about this", or asks you (Hermes) to get a second opinion or a deep spec from a more capable model.
 ---
 
 # ask-fable Skill
 
 **ask-fable** delegates a question or task to a fresh **Claude Code (Fable 5)** worker
-spawned inside herdr, waits for the response, surfaces it back to you (Hermes), and
-closes the worker. The user never has to leave Hermes — they ask you, you ask Fable.
+spawned inside herdr, waits for the answer, surfaces it back to you (Hermes), and
+closes the worker. The user never leaves Hermes — they ask you, you ask Fable.
 
 Use this for:
 - Deep specification work (architecture decisions, SDD specs, interface design)
 - Hyper-complex reasoning that benefits from Fable's stronger capability
-- Getting a strong second opinion before committing to a plan
+- A strong second opinion before committing to a plan
 - Long research prompts that need nuanced, multi-step thinking
 
----
+## Design constraints (read first)
 
-## Prerequisites
+1. **The worker MUST be an interactive Claude Code TUI session** — headless
+   `claude -p` does not draw on the user's Max plan. Always spawn the full TUI
+   via `herdr agent start`.
+2. **Never scrape the TUI screen for the answer.** Use the **file protocol**:
+   the prompt file instructs the worker to write its complete answer to an
+   answer file and echo a sentinel line. The file is the deliverable —
+   untruncated, unwrapped, no TUI chrome.
+3. **Never stream long prompts into the TUI input.** Write the prompt to a file
+   and dispatch a one-line pointer: `Read <file> and follow its instructions.`
 
-- herdr server running: `herdr status`
-- `claude` CLI on PATH at `/opt/homebrew/bin/claude` (or wherever `which claude` resolves)
-- herdr `claude` integration installed: `herdr integration status` → `claude: current`
+## How to invoke
 
----
-
-## Core workflow
-
-### 1. Identify self (always first)
-
-```bash
-SELF=$(herdr agent list | jq -r '.result.agents[] | select(.focused==true) | .pane_id')
-```
-
-Never send keys or close `$SELF`.
-
-### 2. Resolve the claude binary
+The whole workflow is implemented in [`../scripts/ask-fable.sh`](../scripts/ask-fable.sh)
+(symlinked to `~/.local/bin/ask-fable` by the installer). **Run the script — do not
+re-implement the flow inline.**
 
 ```bash
-CLAUDE_BIN=$(which claude 2>/dev/null || echo "/opt/homebrew/bin/claude")
+ask-fable "Design a rate-limiting architecture for a multi-tenant SaaS API"
+ask-fable --file /path/to/long-prompt.md            # long prompts always via file
+ask-fable --cwd /path/to/repo "Spec the auth module" # give the worker repo context
+ask-fable --keep "Draft the spec for X"              # leave worker open for follow-ups
+ask-fable --model claude-sonnet-4-6 "Quick question" # cheaper model for small asks
+FABLE_TIMEOUT=1200000 ask-fable --file big.md        # 20 min for very deep work
 ```
 
-herdr `agent start` requires the **full binary path** as `argv[0]`. The agent name
-`claude` is the integration label only — the binary is resolved separately.
+Output: the complete answer on stdout. On stderr: the worker pane id, the Claude
+**session UUID** (`claude --resume <uuid>` continues the conversation later), and
+the saved answer-file path.
 
-### 3. Spawn a Fable 5 worker
+## What the script does (so you can supervise and debug)
 
-```bash
-PANE=$(herdr agent start claude \
-  --cwd /tmp \
-  --no-focus \
-  -- "$CLAUDE_BIN" --dangerously-skip-permissions \
-  | jq -r '.result.pane_id')
-```
+1. **Identify self** — never send keys to or close your own pane.
+2. **Write the prompt file** `/tmp/ask-fable-<id>.prompt.md` containing the task
+   plus the output protocol (answer → `/tmp/ask-fable-<id>.answer.md`, then echo
+   sentinel `FABLE_ANSWER_COMPLETE_<id>`).
+3. **Spawn**: `herdr agent start claude --cwd <dir> --no-focus -- <full-path-to-claude> --dangerously-skip-permissions`
+   — herdr requires the **full binary path as argv[0]**; flags alone fail with
+   "No viable candidates found in PATH".
+4. **Rename the pane** to `ask-fable` so the fleet view stays readable.
+5. **Wait for startup idle**, auto-accepting the folder-trust prompt if the
+   worker goes `blocked` on it. Any other blocked prompt is surfaced, never
+   auto-approved.
+6. **Dispatch** the one-line pointer, then `herdr wait output --match <sentinel>`.
+7. **Read the answer file** (source of truth even if the sentinel scrolled away).
+8. **Surface the session UUID**, close the worker (unless `--keep`), notify.
 
-`--no-focus` keeps your own pane active. `--dangerously-skip-permissions` lets the
-worker act without approval prompts (safe for read-heavy tasks; audit the prompt if
-the task is write-heavy).
+## Hermes usage pattern
 
-### 4. Wait for startup (idle)
-
-```bash
-herdr agent wait "$PANE" --status idle --timeout 30000
-```
-
-Claude Code shows a splash screen on startup; `idle` means it's ready for input.
-
-### 5. Dispatch the question
-
-```bash
-herdr agent send "$PANE" "$PROMPT"
-herdr pane send-keys "$PANE" Enter
-```
-
-`agent send` types the text; `send-keys Enter` submits it. Do **not** combine them.
-
-### 6. Wait for completion, capture response
-
-```bash
-herdr agent wait "$PANE" --status working --timeout 10000 2>/dev/null || true
-herdr agent wait "$PANE" --status idle --timeout 300000   # 5 min ceiling
-
-RESPONSE=$(herdr pane read "$PANE" --source recent --lines 200 \
-  | jq -r '.result.read.text' 2>/dev/null \
-  || herdr pane read "$PANE" --source recent --lines 200 2>&1)
-```
-
-The `⏺` line(s) in the output hold the model's reply. Parse with:
-```bash
-echo "$RESPONSE" | grep -A 100 '^⏺ ' | sed '/^✻/,$d'
-```
-
-### 7. Surface the response, close the worker
-
-```bash
-echo "$RESPONSE"            # surface to Hermes, which relays to the user
-herdr pane close "$PANE"
-```
-
----
-
-## Full one-shot script
-
-Copy-paste pattern for any `ask-fable` invocation:
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-PROMPT="${1:-Tell me something complex.}"
-CLAUDE_BIN=$(which claude 2>/dev/null || echo "/opt/homebrew/bin/claude")
-SELF=$(herdr agent list | jq -r '.result.agents[] | select(.focused==true) | .pane_id')
-
-echo "→ spawning Fable 5 worker..."
-SPAWN=$(herdr agent start claude --cwd /tmp --no-focus -- "$CLAUDE_BIN" --dangerously-skip-permissions 2>&1)
-PANE=$(echo "$SPAWN" | jq -r '.result.pane_id')
-[ "$PANE" = "null" ] || [ -z "$PANE" ] && { echo "SPAWN FAILED: $SPAWN" >&2; exit 1; }
-echo "  worker: $PANE (self: $SELF)"
-
-echo "→ waiting for startup idle..."
-herdr agent wait "$PANE" --status idle --timeout 30000 >/dev/null
-
-echo "→ dispatching prompt..."
-herdr agent send "$PANE" "$PROMPT"
-herdr pane send-keys "$PANE" Enter
-
-echo "→ waiting for response..."
-herdr agent wait "$PANE" --status working --timeout 10000 2>/dev/null || true
-herdr agent wait "$PANE" --status idle --timeout 300000 >/dev/null
-
-echo "→ reading response..."
-RAW=$(herdr pane read "$PANE" --source recent --lines 200 2>&1)
-REPLY=$(echo "$RAW" | grep -oP '(?<=⏺ ).*' | head -20 || echo "$RAW" | grep -A 50 '⏺' | sed '/^✻/,$d')
-
-echo ""
-echo "━━━ Fable 5 says ━━━"
-echo "$REPLY"
-echo "━━━━━━━━━━━━━━━━━━━━"
-
-herdr pane close "$PANE"
-echo "→ worker closed."
-```
-
----
-
-## Inline Hermes usage pattern
-
-When Hermes receives a user request to "ask Fable" about something, the flow is:
-
-1. **Re-state the question concretely.** Don't forward the raw user message verbatim
-   if it's terse — expand it into a full prompt with context, constraints, and the
-   desired output format. The worker has no prior conversation context.
-
-2. **Prefix the prompt** with a brief framing so Fable understands the caller:
+1. **Re-state the question fully** — the worker has no conversation context.
+   Expand terse user asks into a complete prompt: context, constraints, desired
+   output format.
+2. **Pass it via `--file`** for anything longer than a sentence or two.
+3. **Relay the answer verbatim** (it's already clean markdown from the file).
+4. "ask Fable" is **explicit authorization to spawn** — don't ask permission.
+   Do confirm before acting on destructive recommendations Fable makes.
+5. **Iterative spec work**: use `--keep`, then follow up directly:
+   ```bash
+   herdr agent send <pane> "Revise section 3: <feedback>. Update the same answer file, then echo the sentinel again."
+   herdr pane send-keys <pane> Enter
    ```
-   You are a Fable 5 worker called from a Hermes session via herdr.
-   The user (Hermes's principal) wants: <restated question>.
-   Constraints: <any>.
-   Desired output: <format — e.g. "a structured spec", "a bulleted list", "prose explanation">.
-   ```
+   Or resume a closed worker's session: `claude --resume <uuid>`.
 
-3. **Relay the response** back to the user verbatim (with the `━━━ Fable 5 says ━━━`
-   framing stripped if you prefer prose).
+## Failure modes
 
-4. **Do not ask the user for permission** to spawn — treat "ask Fable" as explicit
-   authorization. Do confirm destructive follow-up actions that Fable recommends.
-
----
-
-## Timeouts and failure modes
-
-| Situation | Behaviour |
+| Situation | What to do |
 |-----------|-----------|
-| `agent start` → `pane_id: null` | Binary not found; resolve `CLAUDE_BIN` manually |
-| `agent wait idle` times out at startup | Claude Code may be prompting for auth; `pane read --source visible` to diagnose |
-| `agent wait idle` times out after dispatch | Task too long; extend `--timeout`; or set `--model claude-sonnet-4-6` for faster turnaround on smaller tasks |
-| Response is empty after idle | The TUI cleared the buffer; read `--source recent --lines 300` and filter for `⏺` |
-| Worker goes `blocked` | `pane read --source visible` → surface prompt to user → `pane send-keys` to answer |
-
----
-
-## Choosing the right model for the worker
-
-The worker inherits whatever model Claude Code is configured for (`Fable 5` on this
-machine). To override for lighter/faster tasks:
-
-```bash
-# Faster, cheaper — good for small specs or quick answers
-herdr agent start claude --cwd /tmp --no-focus \
-  -- "$CLAUDE_BIN" --dangerously-skip-permissions --model claude-sonnet-4-6
-
-# Fable 5 (default on this machine — best for hyper-complex work)
-herdr agent start claude --cwd /tmp --no-focus \
-  -- "$CLAUDE_BIN" --dangerously-skip-permissions
-```
-
----
+| Spawn returns `pane_id: null` | Binary path wrong — `which claude`, set `CLAUDE_BIN` |
+| Startup idle timeout | `herdr pane read <pane> --source visible` — likely auth or update prompt |
+| Worker `blocked` mid-task | Script auto-accepts folder-trust only; everything else → read visible, surface to user |
+| Sentinel seen but file empty | Worker disobeyed protocol; script waits 30s for the file, then leaves the pane open and dumps the screen |
+| State looks wrong | `herdr agent explain <pane>` shows why herdr classified the state (hook vs heuristic) |
+| Answer too short / cut off | It can't be — the file is written by the worker itself; if it looks partial, the worker stopped early: follow up via `--keep`/resume |
 
 ## Quick reference
 
-| Goal | Command / action |
-|------|-----------------|
-| Spawn Fable 5 worker | `herdr agent start claude --cwd /tmp --no-focus -- $(which claude) --dangerously-skip-permissions` |
-| Wait for startup | `herdr agent wait $PANE --status idle --timeout 30000` |
-| Send prompt | `herdr agent send $PANE "$PROMPT"` + `herdr pane send-keys $PANE Enter` |
-| Wait for answer | `herdr agent wait $PANE --status idle --timeout 300000` |
-| Read reply | `herdr pane read $PANE --source recent --lines 200` → grep for `⏺` |
-| Diagnose blank | `herdr pane read $PANE --source visible` |
-| Close worker | `herdr pane close $PANE` |
-| Notify user | `herdr notification show "Fable answered" --body "..." --sound done` |
+| Goal | Command |
+|------|---------|
+| Ask | `ask-fable "question"` / `ask-fable --file prompt.md` |
+| With repo context | `ask-fable --cwd /repo "…"` |
+| Keep worker for follow-ups | `ask-fable --keep "…"` → then `herdr agent send <pane> "…"` + Enter |
+| Resume later | `claude --resume <uuid>` (uuid printed on stderr) |
+| Watch the worker live | `herdr agent read <pane> --source visible` |
+| Diagnose state | `herdr agent explain <pane>` |
+| Cheap model | `ask-fable --model claude-sonnet-4-6 "…"` |

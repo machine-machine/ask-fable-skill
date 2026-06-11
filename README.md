@@ -15,10 +15,15 @@ the user leaving their Hermes session.
 ## What it does
 
 1. Accepts a question or task from Hermes (or directly via CLI).
-2. Spawns a fresh `claude --dangerously-skip-permissions` worker inside herdr
-   (confirmed working on this machine via dry run 2026-06-11: Fable 5, Claude Max).
-3. Sends the prompt, waits for idle, reads the `⏺` reply block from scrollback.
-4. Surfaces the response back and closes the worker.
+2. Spawns a fresh **interactive Claude Code TUI** worker inside herdr — interactive
+   is mandatory: it's what draws on the Max plan (headless `claude -p` does not).
+3. Delivers the prompt via **file protocol**: the worker reads a prompt file,
+   writes its complete answer to an answer file, and echoes a sentinel. No TUI
+   scraping, no truncation — the file is the deliverable.
+4. Surfaces the answer plus the Claude **session UUID** (resume follow-ups with
+   `claude --resume <uuid>`), then closes the worker (or keeps it with `--keep`).
+
+Confirmed working on this machine via dry runs on 2026-06-11 (Fable 5, Claude Max).
 
 ## Trigger phrases
 
@@ -49,8 +54,14 @@ ask-fable --file my-problem.md
 # Use Sonnet instead for quick/cheap tasks
 ask-fable --model claude-sonnet-4-6 "What's the right data structure for X?"
 
-# Override timeout for long research (ms)
-FABLE_TIMEOUT=600000 ask-fable --file big-research-prompt.md
+# Give the worker a repo as context
+ask-fable --cwd /path/to/repo "Write an SDD spec for the auth module"
+
+# Keep the worker open for iterative follow-ups
+ask-fable --keep "Draft the spec; we'll iterate"
+
+# Override timeout for long research (ms; default 600000 = 10 min)
+FABLE_TIMEOUT=1200000 ask-fable --file big-research-prompt.md
 ```
 
 ## How Hermes should use this
